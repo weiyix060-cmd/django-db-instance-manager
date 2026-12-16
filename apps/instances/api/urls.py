@@ -4,8 +4,7 @@
 无需手写 path 列表，接口变更时只改视图。
 """
 
-from rest_framework.routers import DefaultRouter
-
+from apps.instances.api.routers import ApiRouter
 from apps.instances.api.views import (
     ClusterViewSet,
     DailyStatViewSet,
@@ -13,7 +12,7 @@ from apps.instances.api.views import (
     DepartmentViewSet,
 )
 
-router = DefaultRouter()
+router = ApiRouter()
 router.register("departments", DepartmentViewSet, basename="department")
 router.register("clusters", ClusterViewSet, basename="cluster")
 router.register("instances", DBInstanceViewSet, basename="instance")
