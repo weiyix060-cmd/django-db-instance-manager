@@ -1,6 +1,11 @@
 # 数据库实例管理系统
 
-Django + DRF + Celery 实现的数据库实例管理系统，覆盖笔试题方案 A 的全部考点。
+Django + DRF + Celery 实现的数据库实例管理系统
+
+## 文档导航
+
+- [USAGE.md](USAGE.md) —— 使用流程，按考点逐条验证的操作路径
+- [VERIFICATION.md](VERIFICATION.md) —— 功能验证报告，含实际运行输出
 
 ## 功能清单
 
