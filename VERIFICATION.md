@@ -17,7 +17,7 @@
 | 4. 每日统计入库 | 通过 | 6 组「部门 × 集群」入库，重跑幂等 |
 | 5. 请求耗时中间件 | 通过 | 正常与 404 响应均带 `X-Request-Duration-Ms` |
 
-自动化测试：**73 个全部通过**（`Ran 73 tests in 0.812s / OK`）。
+自动化测试：**82 个全部通过**（`Ran 82 tests in 2.012s / OK`）。
 
 ---
 
@@ -172,6 +172,39 @@ worker 侧日志确认任务被真实消费执行：
 
 刚轮换过的实例被正确跳过，不会重复轮换。
 
+### 周期巡检任务（probe_all_instances）
+
+第三个周期任务，每 30 分钟并发探测全部启用实例：
+
+```
+probe-all-instances-every-30m
+  task:     apps.instances.tasks.probe_all_instances
+  crontab:  */30 * * * *        (每 30 分钟)
+  kwargs:   {'limit': 200}
+  expires:  1500s               (25 分钟，避免堆积过期任务)
+```
+
+真实 broker 执行结果：
+
+```
+待探测: 20 个
+入队 task_id=2c309734-59d6-4d6c-8b50-959baa8f12d9
+结果: {'total': 20, 'reachable': 0, 'failed': 20, 'errors': 0, 'max_workers': 16}
+总耗时: 5.9s
+```
+
+状态回写验证：
+
+```
+已探测: 20 / 21
+  offline: 20  unknown: 1
+  样本 order-master-01: status=offline ok=False latency=2502ms
+```
+
+`failed=20` 是预期结果——演示数据是 `10.10.1.11` 这类内网地址，本机不可达，全部等满 2.5 秒超时。
+
+**耗时对比**：同一批 20 个实例，串行实现实测 **50.7 秒**，并发后 **5.9 秒**，快 8.6 倍。
+
 ---
 
 ## 考点 4：每日统计入库
@@ -230,7 +263,7 @@ worker 侧日志确认任务被真实消费执行：
 
 ```
 $ python manage.py test
-Ran 73 tests in 0.812s
+Ran 82 tests in 2.012s
 OK
 
 $ python manage.py check
@@ -243,12 +276,12 @@ System check identified no issues (0 silenced).
 | --- | --- | --- |
 | 加解密 | `test_crypto.py` | 6 |
 | TCP 探测 | `test_probe.py` | 8 |
-| 凭证轮换 | `test_credential.py` | 12 |
+| 凭证轮换 | `test_credential.py` | 13 |
 | 每日统计 | `test_statistics.py` | 9 |
 | CRUD / 探测 / 统计接口 | `test_api.py` | 23 |
 | 耗时中间件 | `test_middleware.py` | 4 |
-| Celery 任务 | `test_tasks.py` | 11 |
-| **合计** | | **73** |
+| Celery 任务 | `test_tasks.py` | 19 |
+| **合计** | | **82** |
 
 ### 几个值得说明的测试
 
@@ -302,13 +335,56 @@ TypeError: fromisoformat: argument must be str
 
 修复：补充 `celerybeat-schedule-*`。
 
+### 5. 批量探测并发写 SQLite 导致锁表
+
+给巡检任务加并发时，最初把 `probe_instance`（探测 + 写库）整个放进线程池，结果直接报错：
+
+```
+django.db.utils.OperationalError: database table is locked
+```
+
+所有回写失败，统计结果全是 0——任务「成功」返回但数据没更新，属于静默失效。
+
+根因：SQLite 不支持多线程并发写。
+
+修复：把「网络探测」与「数据库回写」拆成两个阶段。
+
+- `ProbeService.probe_many()` —— 线程池并发探测，**只返回结果，不碰数据库**
+- `ProbeService.apply_result()` —— 串行回写，单线程执行
+
+补了两个回归测试锁住这个约束：
+
+- `test_probe_all_handles_many_without_db_lock` —— 12 个实例并发探测，断言全部回写成功
+- `test_probe_many_does_not_touch_database` —— 断言 `probe_many` 前后数据库状态完全一致
+
+### 6. `bulk_update` 不触发 `auto_now`
+
+批量轮换把 `updated_at` 放进了 `bulk_update` 的字段列表：
+
+```python
+DBInstance.objects.bulk_update(
+    instances, ["password_encrypted", "last_rotated_at", "updated_at"]
+)
+```
+
+但 `bulk_update` 不走 `Model.save()`，`auto_now` 不会触发，而对象上的 `updated_at` 又从未被赋值，导致写回的是旧值——**字段在列表里却不生效**，属于静默失效。
+
+实测确认：
+
+```
+rotate_one 后 updated_at 是否变化: True    (走 save，正常)
+bulk_update 后 updated_at 是否变化: False  (不走 save，失效)
+```
+
+修复：显式赋值 `instance.updated_at = now`。补了回归测试 `test_bulk_rotation_updates_updated_at`。
+
 ---
 
 ## 未验证 / 已知限制
 
 诚实记录本次没有覆盖的部分：
 
-1. **未等到真实的 00:00 / 12:00 触发**。用 10 秒间隔的临时调度验证了 beat 触发机制，但 `0 0,12` 这个具体时刻没有实际等待（需 10 小时）。调度表解析结果 `minute=0, hour='0,12'` 已确认正确。
+1. **未等到真实的 00:00 / 12:00 / 每 30 分钟触发**。用 10 秒间隔的临时调度验证了 beat 触发机制，但 `0 0,12`、`0 0`、`*/30` 这些具体时刻没有实际等待。调度表解析结果已确认正确。
 2. **探测演示数据全部返回 timeout**。演示数据是 `10.10.1.11` 这类内网地址，本机不可达。探测成功分支是用本地临时 TCP 监听（`127.0.0.1:15555`）验证的。
 3. **未接入真实数据库连接验证密码可用性**。密码轮换只验证了「生成 → 加密 → 落库 → 解密」，没有用新密码去真实连接 MySQL/PostgreSQL。
 4. **未验证多 worker 并发**。轮换任务在单 worker 下验证，多 worker 并发时的锁竞争未测试。

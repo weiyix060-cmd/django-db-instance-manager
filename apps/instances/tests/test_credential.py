@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 
 from django.test import override_settings
@@ -121,3 +122,21 @@ class RotationTests(BaseDataTestCase):
         instance.save(update_fields=["last_rotated_at"])
         summary = service.rotate_due_credentials()
         self.assertEqual(summary.rotated, 1)
+
+    def test_bulk_rotation_updates_updated_at(self):
+        """回归测试：bulk_update 不触发 auto_now。
+
+        批量轮换把 updated_at 放进了字段列表，但若不手动赋值，
+        写回的会是旧值——字段在列表里却不生效，属于静默失效。
+        """
+        instance = self.create_instance()
+        instance.last_rotated_at = None
+        instance.save(update_fields=["last_rotated_at"])
+        instance.refresh_from_db()
+        before = instance.updated_at
+
+        time.sleep(1.05)  # 确保时间戳有可分辨的差异
+        self.service.rotate_due_credentials()
+
+        instance.refresh_from_db()
+        self.assertGreater(instance.updated_at, before)

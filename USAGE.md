@@ -130,6 +130,24 @@ python manage.py rotate_credentials             # 真跑
 
 刚轮换过的实例会被跳过，第二次执行会显示「扫描 0 条」——这是增量筛选在起作用。
 
+### 附加：周期巡检（每 30 分钟）
+
+第三个周期任务，会并发探测所有启用实例并回写状态。想手动触发：
+
+```bash
+python manage.py shell -c "from apps.instances.tasks import probe_all_instances; print(probe_all_instances.apply(kwargs={'limit': 20}).get())"
+```
+
+输出示例：
+
+```
+{'total': 20, 'reachable': 0, 'failed': 20, 'errors': 0, 'only_unprobed': False, 'max_workers': 16}
+```
+
+20 个内网地址全部不可达是正常的。跑完去 `instances` 页面看，`status` 会从 `unknown` 变成 `offline`。
+
+注意这一步**不需要 Celery**，`.apply()` 是同步执行。要看真实异步执行，才需要起 Redis + worker。
+
 ### 考点 4：每日统计
 
 点 **`stats`** → 看到 `2026-12-16` 的 6 条记录，每条是「部门 × 集群」的实例数量。
@@ -229,7 +247,7 @@ python manage.py test
 应该输出：
 
 ```
-Ran 73 tests in 0.8s
+Ran 82 tests in 2.0s
 OK
 ```
 

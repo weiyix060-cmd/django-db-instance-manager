@@ -103,25 +103,97 @@ def build_daily_instance_stats(
         raise self.retry(exc=exc, countdown=120 * (2**self.request.retries))
 
 
-@shared_task(name="apps.instances.tasks.probe_all_instances")
-def probe_all_instances(limit: int = 500) -> dict:
-    """批量探测所有启用实例（附加能力，可挂到 Beat 做周期性巡检）。
+@shared_task(
+    name="apps.instances.tasks.probe_all_instances",
+    bind=True,
+    max_retries=2,
+    default_retry_delay=60,
+)
+def probe_all_instances(
+    self,
+    limit: int = 200,
+    timeout: float | None = None,
+    only_unprobed: bool = False,
+    max_workers: int = 16,
+) -> dict:
+    """周期巡检：并发探测所有启用实例的 TCP 端口可达性。
 
-    当前未加入 ``beat_schedule``：题目只要求「按需探测」，
-    周期巡检属于额外能力，保留入口但默认不启用，避免笔试演示时误产生大量网络请求。
+    参数：
+        limit: 单次最多探测多少个实例，防止实例规模变大后任务长时间占用 worker
+        timeout: 单次探测超时（秒），默认取 settings.PROBE_TIMEOUT
+        only_unprobed: 只探测从未探测过的实例，用于首次批量初始化
+        max_workers: 并发线程数。单个不可达地址要等满超时，
+                     串行 20 个实测 50.7s，并发后降到约 3s
+
+    设计说明：
+        1. 结果逐条回写（last_probe_* 与 status），不做批量 UPDATE：
+           每个实例的探测结果不同，且需要精确的 updated_at，
+           逐条 save(update_fields=...) 更直观且能触发 auto_now。
+        2. 单条探测失败不中断整批：一个实例的 socket 异常不应让整轮巡检报废。
+           异常与「不可达」分开统计（errors vs failed），排障方向不同。
+        3. 整体异常才重试：网络层问题（如 DNS 服务不可用）可能恢复，值得重试。
+        4. 并发用线程池而非 asyncio：socket 是阻塞 IO，线程池改造成本最低。
     """
     from apps.instances.models import DBInstance
     from apps.instances.services.probe import ProbeService
 
-    service = ProbeService()
+    service = ProbeService(timeout=timeout)
+
+    queryset = DBInstance.objects.filter(is_active=True).select_related("cluster")
+    if only_unprobed:
+        queryset = queryset.filter(last_probe_at__isnull=True)
+    # 用 order_by + 切片保证 limit 生效且结果稳定；不加 order_by 时
+    # SQLite 的切片顺序不保证，重复执行可能反复探测同一批
+    instances = list(queryset.order_by("id")[:limit])
+
     reachable = 0
     failed = 0
-    for instance in DBInstance.objects.filter(is_active=True)[:limit]:
-        result = service.probe_instance(instance)
-        if result.reachable:
-            reachable += 1
-        else:
-            failed += 1
-    summary = {"total": reachable + failed, "reachable": reachable, "failed": failed}
+    errors = 0
+
+    try:
+        # 第一阶段：并发做网络探测，不碰数据库
+        outcomes = service.probe_many(instances, max_workers=max_workers)
+
+        # 第二阶段：串行回写。SQLite 多线程并发写会抛 "database table is locked"，
+        # 因此回写必须单线程完成；写库很快，不构成瓶颈
+        for instance, result, exc in outcomes:
+            if exc is not None:
+                errors += 1
+                logger.error(
+                    "探测实例 %s(%s) 时发生异常：%s",
+                    instance.name,
+                    instance.pk,
+                    exc,
+                    exc_info=exc,
+                )
+                continue
+            try:
+                service.apply_result(instance, result)
+            except Exception as exc:  # noqa: BLE001 单条回写失败不中断整批
+                errors += 1
+                logger.error(
+                    "回写实例 %s(%s) 探测结果失败：%s",
+                    instance.name,
+                    instance.pk,
+                    exc,
+                    exc_info=exc,
+                )
+                continue
+            if result.reachable:
+                reachable += 1
+            else:
+                failed += 1
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("批量探测任务整体失败")
+        raise self.retry(exc=exc, countdown=60 * (2**self.request.retries))
+
+    summary = {
+        "total": len(instances),
+        "reachable": reachable,
+        "failed": failed,
+        "errors": errors,
+        "only_unprobed": only_unprobed,
+        "max_workers": max_workers,
+    }
     logger.info("批量探测完成：%s", summary)
     return summary

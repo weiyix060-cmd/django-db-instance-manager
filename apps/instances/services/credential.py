@@ -155,6 +155,9 @@ class CredentialService:
             try:
                 instance.password_encrypted = encrypt(self.generate_password())
                 instance.last_rotated_at = now
+                # bulk_update 不会触发 auto_now，必须手动赋值，
+                # 否则 updated_at 会被写回旧值（字段在列表里但不生效）
+                instance.updated_at = now
                 rotated += 1
             except Exception:  # noqa: BLE001 单条失败不中断整批
                 summary.failed += 1

@@ -21,6 +21,7 @@ import errno
 import logging
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from django.conf import settings
@@ -127,26 +128,12 @@ class ProbeService:
     def probe_instance(self, instance) -> ProbeResult:
         """探测某个 DBInstance，并把结果回写到实例上。
 
-        回写用 ``update_fields`` 只更新 4 个字段，
-        避免把整个对象写回覆盖掉并发修改的其他字段。
+        供单条探测接口使用（HTTP 同步链路）。
+        批量巡检请用 ``probe_many`` + ``apply_result``，不要在线程池里调本方法
+        ——多线程写 SQLite 会锁表。
         """
         result = self.probe(instance.host, instance.port)
-
-        instance.last_probe_at = timezone.now()
-        instance.last_probe_ok = result.reachable
-        instance.last_probe_latency_ms = result.latency_ms
-        instance.status = (
-            instance.Status.ONLINE if result.reachable else instance.Status.OFFLINE
-        )
-        instance.save(
-            update_fields=[
-                "last_probe_at",
-                "last_probe_ok",
-                "last_probe_latency_ms",
-                "status",
-                "updated_at",
-            ]
-        )
+        self.apply_result(instance, result)
         logger.info(
             "探测实例 %s(%s:%s) 结果=%s 耗时=%.2fms",
             instance.name,
@@ -167,6 +154,58 @@ class ProbeService:
             latency_ms=(time.perf_counter() - started_at) * 1000.0,
             error_code=code,
             error_message=message,
+        )
+
+    def probe_many(self, instances: list, max_workers: int = 16) -> list[tuple[object, ProbeResult | None, Exception | None]]:
+        """并发探测多个实例的端口，**只做网络探测，不写数据库**。
+
+        返回 (实例, 结果, 异常) 三元组列表，由调用方负责回写。
+
+        为什么必须把「探测」和「回写」分开：
+            SQLite 在多线程并发写时会抛 "database table is locked"。
+            网络探测是 IO 密集型，可以安全并发；数据库写入必须串行。
+            把两者混在同一个线程池任务里，会直接触发锁表错误。
+
+        为什么用线程池而不是 asyncio：
+            socket.create_connection 是阻塞 IO，线程池改造成本最低，
+            不引入 async 框架依赖；GIL 对阻塞 IO 影响很小。
+
+        为什么把异常一起返回而不是抛出：
+            单个实例探测失败（DNS 解析异常、参数非法等）不应中断整批，
+            由调用方决定如何记录。异常与「不可达」是两回事，需要分开统计。
+        """
+        if not instances:
+            return []
+
+        # 线程数不超过实例数，避免创建无意义的空线程
+        workers = max(1, min(max_workers, len(instances)))
+
+        def _run(instance):
+            try:
+                return instance, self.probe(instance.host, instance.port), None
+            except Exception as exc:  # noqa: BLE001 单条异常交由调用方处理
+                return instance, None, exc
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_run, instances))
+
+    @staticmethod
+    def apply_result(instance, result: ProbeResult) -> None:
+        """把探测结果回写到实例。串行调用，不要放进线程池。"""
+        instance.last_probe_at = timezone.now()
+        instance.last_probe_ok = result.reachable
+        instance.last_probe_latency_ms = result.latency_ms
+        instance.status = (
+            instance.Status.ONLINE if result.reachable else instance.Status.OFFLINE
+        )
+        instance.save(
+            update_fields=[
+                "last_probe_at",
+                "last_probe_ok",
+                "last_probe_latency_ms",
+                "status",
+                "updated_at",
+            ]
         )
 
     @staticmethod

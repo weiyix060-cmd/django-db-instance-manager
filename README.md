@@ -16,6 +16,7 @@ Django + DRF + Celery 实现的数据库实例管理系统
 | 主动探测 API | `POST /api/instances/{id}/probe/`，TCP 端口连通性探测，同步返回耗时与失败原因 |
 | 12h 密码轮换 + 加密 | Celery Beat 每 12 小时触发，密码 Fernet 对称加密落库 |
 | 每日统计入库 | 每天 00:00 按部门 × 集群统计实例数量，`update_or_create` 幂等写入 |
+| 周期端口巡检 | 每 30 分钟并发探测全部启用实例，结果回写状态（附加能力） |
 | 请求耗时中间件 | `RequestTimingMiddleware`，写日志 + 响应头 `X-Request-Duration-Ms` |
 
 ## 快速开始
@@ -108,7 +109,7 @@ curl -X POST http://127.0.0.1:8000/api/stats/rebuild/ \
 ```
 db-instance-manager/
 ├── config/                    # 项目配置，不含业务逻辑
-│   ├── celery.py              # Celery 应用 + beat_schedule（12h 轮换 / 每日统计）
+│   ├── celery.py              # Celery 应用 + beat_schedule（12h 轮换 / 每日统计 / 30m 巡检）
 │   ├── settings/
 │   │   ├── base.py            # 公共配置
 │   │   ├── dev.py             # 开发：SQLite + DEBUG
@@ -129,7 +130,7 @@ db-instance-manager/
 │       │   └── statistics.py  # 分组聚合统计
 │       ├── tasks.py           # Celery 任务（薄封装）
 │       ├── management/commands/  # 手动触发命令
-│       └── tests/             # 73 个测试
+│       └── tests/             # 82 个测试
 └── scripts/
 ```
 
@@ -170,7 +171,7 @@ db-instance-manager/
 ## 测试
 
 ```bash
-.venv/Scripts/python.exe manage.py test          # 73 个测试
+.venv/Scripts/python.exe manage.py test          # 82 个测试
 .venv/Scripts/python.exe manage.py test apps.instances.tests.test_probe -v 2
 ```
 

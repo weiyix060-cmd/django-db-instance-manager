@@ -39,6 +39,15 @@ app.conf.beat_schedule = {
         "schedule": crontab(minute=0, hour=0),
         "options": {"expires": 3600 * 6},
     },
+    # 每 30 分钟巡检一次全部启用实例的端口可达性
+    # 与轮换/统计错开分钟，避免同一时刻集中占用 worker
+    "probe-all-instances-every-30m": {
+        "task": "apps.instances.tasks.probe_all_instances",
+        "schedule": crontab(minute="*/30"),
+        "kwargs": {"limit": 200},
+        # 巡检结果有时效性，堆积的旧任务没有意义：超过 25 分钟即丢弃
+        "options": {"expires": 60 * 25},
+    },
 }
 
 app.conf.timezone = "Asia/Shanghai"
