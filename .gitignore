@@ -21,6 +21,8 @@ db.sqlite3
 db.sqlite3-journal
 celerybeat-schedule
 celerybeat-schedule.*
+# SQLite WAL 模式下的 beat 状态文件后缀是 -shm/-wal（无点号），上面的 .* 匹配不到
+celerybeat-schedule-*
 celerybeat.pid
 
 # 静态文件收集目录
